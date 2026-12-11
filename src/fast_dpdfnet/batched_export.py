@@ -42,6 +42,16 @@ def export_batched_baseline(
 
     orig = onnx.load(str(src_path))
     inits = {i.name: numpy_helper.to_array(i).copy() for i in orig.graph.initializer}
+    # Conv name remap: exporter hardcodes onnx::Conv_1436..; source graphs may number
+    # initializers with a constant offset (e.g. baseline export numbers them -421).
+    if "onnx::Conv_1436" not in inits:
+        _src = sorted((n for n in inits if n.startswith("onnx::Conv_")),
+                      key=lambda n: int(n.rsplit("_", 1)[1]))
+        if not _src:
+            raise ValueError("source ONNX has no onnx::Conv_* initializers")
+        _off = 1436 - int(_src[0].rsplit("_", 1)[1])
+        inits.update({f"onnx::Conv_{int(n.rsplit('_', 1)[1]) + _off}": v
+                      for n, v in inits.items() if n.startswith("onnx::Conv_")})
     orig_meta = {p.key: p.value for p in orig.metadata_props}
     if orig_meta.get("profile") != "dpdfnet_16khz" or int(orig_meta.get("state_size", "0")) != 38256:
         raise ValueError(
@@ -114,10 +124,23 @@ def export_batched_baseline(
             self.df_conv1_dw, self.df_conv1_pw = self._dw_pw("model.enc.df_conv1.0.weight", "onnx::Conv_1451", "onnx::Conv_1452", (1, 2))
 
             def gl(prefix, G):
-                return GroupedLinearBMM(
-                    [inits[f"{prefix}.{g}.weight"] for g in range(G)],
-                    [inits[f"{prefix}.{g}.bias"] for g in range(G)],
-                )
+                ws, bs = [], []
+                for g in range(G):
+                    wn, bn = f"{prefix}.{g}.weight", f"{prefix}.{g}.bias"
+                    if wn in inits:
+                        ws.append(inits[wn]); bs.append(inits[bn])
+                    elif f"{prefix.rsplit('.layers', 1)[0]}.weight" in inits:
+                        # grouped weight stored (G, Cin, Cout), bias (G*Cout,)
+                        _base = prefix.rsplit(".layers", 1)[0]
+                        w = inits[f"{_base}.weight"]; b = inits[f"{_base}.bias"]
+                        wo = w.shape[2]
+                        ws.append(w[g].T); bs.append(b[g * wo:(g + 1) * wo])
+                    else:
+                        # fused grouped linear: weight (G*Cout, Cin), group-major
+                        w = inits[f"{prefix}.weight"]; b = inits[f"{prefix}.bias"]
+                        n = w.shape[0] // G
+                        ws.append(w[g * n:(g + 1) * n]); bs.append(b[g * n:(g + 1) * n])
+                return GroupedLinearBMM(ws, bs)
 
             self.df_fc_emb = gl("model.enc.df_fc_emb.0.layers", 32)
             self.enc_lin_in = gl("model.enc.emb_gru.linear_in.0.layers", 16)

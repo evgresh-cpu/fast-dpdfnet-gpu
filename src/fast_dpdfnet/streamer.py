@@ -51,7 +51,7 @@ class FastDPDFNet:
         so.intra_op_num_threads = intra_op_threads
         so.inter_op_num_threads = 1
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        self.sess = ort.InferenceSession(str(self.model_path), so, providers=["CPUExecutionProvider"])
+        self.sess = ort.InferenceSession(str(self.model_path), so, providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
         self.in_names = [i.name for i in self.sess.get_inputs()]
 
         meta = self.sess.get_modelmeta().custom_metadata_map
@@ -268,6 +268,7 @@ class FastDPDFNet:
 
         orig_16k_len = len(pcm16k)
         step_T = self.fixed_t if self.fixed_t is not None else max(1, (orig_16k_len + 640) // 160)
+        step_T = min(step_T, 1875)
         padded = np.pad(pcm16k, (160, 480 + step_T * 160), mode="reflect")
         n_frames = ((len(padded) - 160) // (step_T * 160)) * step_T
         state.stft_tail = padded[:160].copy()
